@@ -37,6 +37,7 @@ class SignatureOverlayView @JvmOverloads constructor(
         DRAGGING,
         RESIZING_HANDLE,
         PINCH_RESIZING,
+        CLOSE_TAP_CANDIDATE,
         EMPTY_WHILE_SELECTED,
         PAGE_TAP_CANDIDATE
     }
@@ -52,6 +53,9 @@ class SignatureOverlayView @JvmOverloads constructor(
     private var lastTouchY = 0f
     private var downScreenX = 0f
     private var downScreenY = 0f
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var closeCandidateOverlayId: String? = null
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
     // Anchor & baseline untuk drag corner resize handle (aspect ratio terkunci, tanpa loncatan).
@@ -245,9 +249,12 @@ class SignatureOverlayView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN -> {
                 downScreenX = event.x
                 downScreenY = event.y
+                downRawX = event.rawX
+                downRawY = event.rawY
                 lastTouchX = touchX
                 lastTouchY = touchY
                 interactionMode = InteractionMode.NONE
+                closeCandidateOverlayId = null
 
                 val selected = selectedOverlay()
                 if (selected != null) {
@@ -260,10 +267,11 @@ class SignatureOverlayView @JvmOverloads constructor(
                         // Jika dua-duanya masuk area sentuh pada paraf ekstra mungil, pilih sudut
                         // terdekat (tie -> resize agar tidak tidak sengaja menghapus).
                         if (hitsClose && (!hitsResize || distClose < distResize)) {
-                            overlays.removeAll { it.id == selected.id }
-                            updateSelection(null)
-                            onOverlaysChanged(overlays.toList())
-                            invalidate()
+                            // Jangan hapus di ACTION_DOWN dan jangan disallow intercept:
+                            // biarkan parent (RecyclerView / ZoomableContainer) tetap bebas
+                            // scroll/pan jika user ternyata menggeser halaman.
+                            interactionMode = InteractionMode.CLOSE_TAP_CANDIDATE
+                            closeCandidateOverlayId = selected.id
                             return true
                         }
                         interactionMode = InteractionMode.RESIZING_HANDLE
@@ -303,6 +311,7 @@ class SignatureOverlayView @JvmOverloads constructor(
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (selectedOverlayId != null && interactionMode != InteractionMode.RESIZING_HANDLE) {
+                    closeCandidateOverlayId = null
                     interactionMode = InteractionMode.PINCH_RESIZING
                     parent?.requestDisallowInterceptTouchEvent(true)
                     return true
@@ -363,6 +372,16 @@ class SignatureOverlayView @JvmOverloads constructor(
                         return true
                     }
 
+                    InteractionMode.CLOSE_TAP_CANDIDATE -> {
+                        val movedDist = hypot(event.rawX - downRawX, event.rawY - downRawY)
+                        if (movedDist >= touchSlop || event.pointerCount > 1) {
+                            closeCandidateOverlayId = null
+                            interactionMode = InteractionMode.NONE
+                            return false
+                        }
+                        return true
+                    }
+
                     InteractionMode.EMPTY_WHILE_SELECTED -> {
                         if (scaleDetector.isInProgress || event.pointerCount > 1) {
                             interactionMode = InteractionMode.PINCH_RESIZING
@@ -393,11 +412,30 @@ class SignatureOverlayView @JvmOverloads constructor(
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_CANCEL -> {
                 val finishedMode = interactionMode
+                val candidateCloseId = closeCandidateOverlayId
                 interactionMode = InteractionMode.NONE
+                closeCandidateOverlayId = null
                 parent?.requestDisallowInterceptTouchEvent(false)
 
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     when (finishedMode) {
+                        InteractionMode.CLOSE_TAP_CANDIDATE -> {
+                            val movedDist = hypot(event.rawX - downRawX, event.rawY - downRawY)
+                            val selected = selectedOverlay()
+                            if (
+                                movedDist < touchSlop &&
+                                event.pointerCount == 1 &&
+                                candidateCloseId != null &&
+                                selected != null &&
+                                selected.id == candidateCloseId &&
+                                closeHitRect(overlayRect(selected)).contains(touchX, touchY)
+                            ) {
+                                overlays.removeAll { it.id == selected.id }
+                                updateSelection(null)
+                                onOverlaysChanged(overlays.toList())
+                                invalidate()
+                            }
+                        }
                         InteractionMode.EMPTY_WHILE_SELECTED -> {
                             updateSelection(null)
                             onPageTapped()
@@ -494,8 +532,18 @@ class SignatureOverlayView @JvmOverloads constructor(
         )
     }
 
+    private fun effectiveZoomScale(): Float {
+        var totalScale = scaleX.coerceAtLeast(0.01f)
+        var current: View? = parent as? View
+        while (current != null) {
+            totalScale *= current.scaleX.coerceAtLeast(0.01f)
+            current = current.parent as? View
+        }
+        return totalScale.coerceAtLeast(1f)
+    }
+
     private fun closeHitRect(overlayRect: RectF): RectF {
-        val half = dpToBitmap(20f) // 40dp touch target di pojok kiri-atas
+        val half = dpToBitmap(15f) / effectiveZoomScale() // 30dp touch target di layar fisik
         return RectF(
             overlayRect.left - half,
             overlayRect.top - half,

@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.view.MotionEvent
 import android.view.ViewConfiguration
+import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import com.wantox86.signpdf.domain.model.OverlayType
 import com.wantox86.signpdf.domain.model.SignatureOverlay
@@ -233,6 +234,100 @@ class SignatureOverlayViewTest {
         view.onTouchEvent(up)
         down.recycle()
         up.recycle()
+
+        assertEquals(1, commits.size)
+        assertTrue(commits.single().isEmpty())
+    }
+
+    @Test
+    fun `ACTION_DOWN on close button alone does not immediately remove overlay`() {
+        view.selectOverlay(overlay.id)
+        val commits = mutableListOf<List<SignatureOverlay>>()
+        view.onOverlaysChanged = { commits.add(it) }
+
+        val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 400f, 600f, 0)
+        val handled = view.onTouchEvent(down)
+        down.recycle()
+
+        assertTrue(handled)
+        assertTrue("ACTION_DOWN alone must not delete overlay", commits.isEmpty())
+        assertTrue("Overlay must remain selected until ACTION_UP", view.hasSelectedOverlay())
+    }
+
+    @Test
+    fun `dragging past touchSlop starting on close button cancels delete and yields to parent`() {
+        view.selectOverlay(overlay.id)
+        val commits = mutableListOf<List<SignatureOverlay>>()
+        view.onOverlaysChanged = { commits.add(it) }
+
+        val slop = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat()
+        val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 400f, 600f, 0)
+        val move = MotionEvent.obtain(0L, 16L, MotionEvent.ACTION_MOVE, 400f, 600f - slop - 20f, 0)
+        val up = MotionEvent.obtain(0L, 32L, MotionEvent.ACTION_UP, 400f, 600f - slop - 20f, 0)
+
+        assertTrue(view.onTouchEvent(down))
+        val moveHandled = view.onTouchEvent(move)
+        view.onTouchEvent(up)
+        down.recycle()
+        move.recycle()
+        up.recycle()
+
+        assertFalse("ACTION_MOVE past touchSlop should return false so parent can scroll/pan", moveHandled)
+        assertTrue("Drag starting on close button must not delete overlay", commits.isEmpty())
+        assertTrue(view.hasSelectedOverlay())
+    }
+
+    @Test
+    fun `ACTION_CANCEL after ACTION_DOWN on close button does not remove overlay`() {
+        view.selectOverlay(overlay.id)
+        val commits = mutableListOf<List<SignatureOverlay>>()
+        view.onOverlaysChanged = { commits.add(it) }
+
+        val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 400f, 600f, 0)
+        val cancel = MotionEvent.obtain(0L, 16L, MotionEvent.ACTION_CANCEL, 400f, 600f, 0)
+
+        view.onTouchEvent(down)
+        view.onTouchEvent(cancel)
+        down.recycle()
+        cancel.recycle()
+
+        assertTrue("Parent intercept (ACTION_CANCEL) must not delete overlay", commits.isEmpty())
+        assertTrue(view.hasSelectedOverlay())
+    }
+
+    @Test
+    fun `zoomed parent shrinks closeHitRect in view coordinates so outer touch does not delete`() {
+        val parent = FrameLayout(view.context)
+        parent.scaleX = 2f
+        parent.scaleY = 2f
+        parent.addView(view)
+
+        view.selectOverlay(overlay.id)
+        val commits = mutableListOf<List<SignatureOverlay>>()
+        view.onOverlaysChanged = { commits.add(it) }
+
+        val density = view.resources.displayMetrics.density
+        // At 1x zoom, closeHitRect half is 15dp; at 2x zoom, compensated half is 7.5dp.
+        // Touching 10dp outside top-left corner must NOT trigger close at 2x zoom.
+        val outerX = overlay.x - 10f * density
+        val outerY = overlay.y - 10f * density
+        val downOuter = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, outerX, outerY, 0)
+        val upOuter = MotionEvent.obtain(0L, 20L, MotionEvent.ACTION_UP, outerX, outerY, 0)
+        view.onTouchEvent(downOuter)
+        view.onTouchEvent(upOuter)
+        downOuter.recycle()
+        upOuter.recycle()
+
+        assertTrue("Outer touch outside compensated closeHitRect at 2x zoom must not delete", commits.isEmpty())
+        assertTrue(view.hasSelectedOverlay())
+
+        // Direct tap at top-left corner (0dp offset) still deletes overlay at 2x zoom.
+        val downCenter = MotionEvent.obtain(0L, 40L, MotionEvent.ACTION_DOWN, overlay.x, overlay.y, 0)
+        val upCenter = MotionEvent.obtain(0L, 60L, MotionEvent.ACTION_UP, overlay.x, overlay.y, 0)
+        view.onTouchEvent(downCenter)
+        view.onTouchEvent(upCenter)
+        downCenter.recycle()
+        upCenter.recycle()
 
         assertEquals(1, commits.size)
         assertTrue(commits.single().isEmpty())

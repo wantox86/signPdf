@@ -6,9 +6,11 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.widget.TextView
+import kotlin.math.abs
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
@@ -230,6 +232,248 @@ class PdfEditorPageAndResizeInstrumentedTest {
 
                 val zoomContainer = activity.findViewById<ZoomableContainer>(R.id.zoomable_container)
                 assertFalse("After deselecting overlay, page zoom must be re-enabled", zoomContainer.shouldDisallowZoom())
+            }
+        }
+        pdfFile.delete()
+    }
+
+    private fun createFourPagePortraitPdf(context: Context): File {
+        val file = File(context.cacheDir, "qa_four_page_portrait.pdf")
+        PDDocument().use { doc ->
+            repeat(4) {
+                doc.addPage(PDPage(PDRectangle(612f, 792f)))
+            }
+            doc.save(file)
+        }
+        return file
+    }
+
+    private fun overlayPointInZoomContainer(
+        zoomContainer: ZoomableContainer,
+        rv: RecyclerView,
+        ovView: SignatureOverlayView,
+        bitmapX: Float,
+        bitmapY: Float
+    ): Pair<Float, Float> {
+        val scale = ovView.width.toFloat() / 1080f
+        val localX = bitmapX * scale
+        val localY = bitmapY * scale
+        val ovLoc = IntArray(2)
+        val zcLoc = IntArray(2)
+        ovView.getLocationInWindow(ovLoc)
+        zoomContainer.getLocationInWindow(zcLoc)
+        val xInZoom = (ovLoc[0] - zcLoc[0]) + localX * rv.scaleX
+        val yInZoom = (ovLoc[1] - zcLoc[1]) + localY * rv.scaleY
+        return xInZoom to yInZoom
+    }
+
+    private fun dispatchDragOnZoomContainer(
+        zoomContainer: ZoomableContainer,
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        steps: Int = 10
+    ) {
+        val downTime = SystemClock.uptimeMillis()
+        var eventTime = downTime
+        val down = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_DOWN, startX, startY, 0)
+        zoomContainer.dispatchTouchEvent(down)
+        down.recycle()
+
+        for (i in 1..steps) {
+            eventTime += 16L
+            val fraction = i.toFloat() / steps.toFloat()
+            val curX = startX + (endX - startX) * fraction
+            val curY = startY + (endY - startY) * fraction
+            val move = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_MOVE, curX, curY, 0)
+            zoomContainer.dispatchTouchEvent(move)
+            move.recycle()
+        }
+
+        eventTime += 16L
+        val up = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, endX, endY, 0)
+        zoomContainer.dispatchTouchEvent(up)
+        up.recycle()
+    }
+
+    private fun dispatchTapOnZoomContainer(
+        zoomContainer: ZoomableContainer,
+        x: Float,
+        y: Float
+    ) {
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = MotionEvent.obtain(downTime, downTime + 20L, MotionEvent.ACTION_UP, x, y, 0)
+        zoomContainer.dispatchTouchEvent(down)
+        zoomContainer.dispatchTouchEvent(up)
+        down.recycle()
+        up.recycle()
+    }
+
+    @Test
+    fun draggingOrPanningNearCloseCornerPreservesOverlayAndCleanTapDeletesIt() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pdfFile = createFourPagePortraitPdf(context)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            data = Uri.fromFile(pdfFile)
+        }
+
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            // 1. Wait until pages are rendered and Page 1 holder is bound
+            waitUntil {
+                var ready = false
+                scenario.onActivity { activity ->
+                    val rv = activity.findViewById<RecyclerView>(R.id.recycler_pdf_pages)
+                    val loading = activity.findViewById<View>(R.id.progress_loading_pages)
+                    ready = rv != null &&
+                        rv.adapter?.itemCount == 4 &&
+                        rv.findViewHolderForAdapterPosition(0) != null &&
+                        loading?.visibility == View.GONE
+                }
+                ready
+            }
+
+            // Seed saved TTD bitmap
+            scenario.onActivity { activity ->
+                val sigVm = ViewModelProvider(activity)[SignatureViewModel::class.java]
+                kotlinx.coroutines.runBlocking {
+                    sigVm.saveBitmapNow(createDummySignatureBitmap(), OverlayType.TTD)
+                }
+            }
+
+            // Place TTD on Page 1 via dock button + picker sheet
+            scenario.onActivity { activity ->
+                activity.findViewById<View>(R.id.btn_dock_sign).performClick()
+            }
+
+            waitUntil {
+                var placed = false
+                scenario.onActivity { activity ->
+                    val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
+                    val sheet = navHost?.childFragmentManager?.findFragmentByTag("signature_picker_ttd")
+                    val savedCard = sheet?.view?.findViewById<View>(R.id.card_sheet_saved_ttd)
+                    if (savedCard?.visibility == View.VISIBLE) {
+                        savedCard.performClick()
+                        placed = true
+                    }
+                }
+                placed
+            }
+
+            waitUntil {
+                var selected = false
+                scenario.onActivity { activity ->
+                    val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
+                    val editor = navHost?.childFragmentManager?.fragments
+                        ?.firstOrNull { it is PdfEditorFragment } as? PdfEditorFragment
+                    val rv = activity.findViewById<RecyclerView>(R.id.recycler_pdf_pages)
+                    val ovView0 = rv.findViewHolderForAdapterPosition(0)
+                        ?.itemView?.findViewById<SignatureOverlayView>(R.id.signature_overlay_view)
+                    if (editor != null && ovView0 != null) {
+                        val ovs = ViewModelProvider(editor)[PdfEditorViewModel::class.java].overlays.value
+                        selected = ovs.size == 1 && ovView0.hasSelectedOverlay()
+                    }
+                }
+                selected
+            }
+
+            // 2. Unzoomed scroll starting right on top-left closeHitRect of selected TTD:
+            //    overlay must survive AND RecyclerView must scroll vertically.
+            scenario.onActivity { activity ->
+                val zoomContainer = activity.findViewById<ZoomableContainer>(R.id.zoomable_container)
+                val rv = activity.findViewById<RecyclerView>(R.id.recycler_pdf_pages)
+                val ovView0 = rv.findViewHolderForAdapterPosition(0)!!
+                    .itemView.findViewById<SignatureOverlayView>(R.id.signature_overlay_view)
+                val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
+                val editor = navHost!!.childFragmentManager.fragments
+                    .first { it is PdfEditorFragment } as PdfEditorFragment
+                val vm = ViewModelProvider(editor)[PdfEditorViewModel::class.java]
+                val ov = vm.overlays.value.single()
+
+                val initialScroll = rv.computeVerticalScrollOffset()
+                val (closeX, closeY) = overlayPointInZoomContainer(zoomContainer, rv, ovView0, ov.x, ov.y)
+                dispatchDragOnZoomContainer(zoomContainer, closeX, closeY, closeX, closeY - 260f)
+
+                assertEquals("Unzoomed drag from closeHitRect must NOT delete TTD", 1, vm.overlays.value.size)
+                assertTrue(
+                    "Unzoomed drag from closeHitRect must scroll page (before=$initialScroll, after=${rv.computeVerticalScrollOffset()})",
+                    rv.computeVerticalScrollOffset() > initialScroll
+                )
+            }
+
+            // Reset scroll to top so Page 1 & TTD are centered before zooming
+            scenario.onActivity { activity ->
+                val rv = activity.findViewById<RecyclerView>(R.id.recycler_pdf_pages)
+                rv.scrollToPosition(0)
+            }
+            waitUntil {
+                var atTop = false
+                scenario.onActivity { activity ->
+                    val rv = activity.findViewById<RecyclerView>(R.id.recycler_pdf_pages)
+                    atTop = rv.computeVerticalScrollOffset() == 0 &&
+                        rv.findViewHolderForAdapterPosition(0) != null
+                }
+                atTop
+            }
+
+            // 3. Zoomed (~1.8x) pan starting near top-left close corner of TTD:
+            //    overlay must survive AND ZoomableContainer must pan child RecyclerView.
+            scenario.onActivity { activity ->
+                val zoomContainer = activity.findViewById<ZoomableContainer>(R.id.zoomable_container)
+                val rv = activity.findViewById<RecyclerView>(R.id.recycler_pdf_pages)
+                val ovView0 = rv.findViewHolderForAdapterPosition(0)!!
+                    .itemView.findViewById<SignatureOverlayView>(R.id.signature_overlay_view)
+                val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
+                val editor = navHost!!.childFragmentManager.fragments
+                    .first { it is PdfEditorFragment } as PdfEditorFragment
+                val vm = ViewModelProvider(editor)[PdfEditorViewModel::class.java]
+                val ov = vm.overlays.value.single()
+
+                zoomContainer.setZoomScale(1.8f)
+                val initialTx = rv.translationX
+                val initialTy = rv.translationY
+
+                val (closeX, closeY) = overlayPointInZoomContainer(zoomContainer, rv, ovView0, ov.x, ov.y)
+                dispatchDragOnZoomContainer(zoomContainer, closeX, closeY, closeX - 140f, closeY - 120f)
+
+                assertEquals("Zoomed pan from close corner must NOT delete TTD", 1, vm.overlays.value.size)
+                val panned = abs(rv.translationX - initialTx) > 20f || abs(rv.translationY - initialTy) > 20f
+                assertTrue(
+                    "Zoomed pan from close corner must translate RecyclerView (tx=${rv.translationX}, ty=${rv.translationY})",
+                    panned
+                )
+
+                // Reset zoom back to 1x before testing clean close tap
+                zoomContainer.setZoomScale(1f)
+            }
+
+            // 4. Clean tap directly on top-left close button deletes TTD
+            scenario.onActivity { activity ->
+                val zoomContainer = activity.findViewById<ZoomableContainer>(R.id.zoomable_container)
+                val rv = activity.findViewById<RecyclerView>(R.id.recycler_pdf_pages)
+                val ovView0 = rv.findViewHolderForAdapterPosition(0)!!
+                    .itemView.findViewById<SignatureOverlayView>(R.id.signature_overlay_view)
+                val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
+                val editor = navHost!!.childFragmentManager.fragments
+                    .first { it is PdfEditorFragment } as PdfEditorFragment
+                val vm = ViewModelProvider(editor)[PdfEditorViewModel::class.java]
+                val ov = vm.overlays.value.single()
+
+                val (closeX, closeY) = overlayPointInZoomContainer(zoomContainer, rv, ovView0, ov.x, ov.y)
+                dispatchTapOnZoomContainer(zoomContainer, closeX, closeY)
+            }
+
+            waitUntil {
+                var deleted = false
+                scenario.onActivity { activity ->
+                    val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
+                    val editor = navHost!!.childFragmentManager.fragments
+                        .first { it is PdfEditorFragment } as PdfEditorFragment
+                    deleted = ViewModelProvider(editor)[PdfEditorViewModel::class.java].overlays.value.isEmpty()
+                }
+                deleted
             }
         }
         pdfFile.delete()

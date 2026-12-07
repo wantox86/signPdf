@@ -76,6 +76,12 @@ class ZoomableContainer @JvmOverloads constructor(
 
     private fun targetChild(): View? = if (childCount > 0) getChildAt(0) else null
 
+    internal fun setZoomScale(newScale: Float) {
+        val target = targetChild() ?: return
+        scale = newScale.coerceIn(MIN_SCALE, MAX_SCALE)
+        applyTransform(target)
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
