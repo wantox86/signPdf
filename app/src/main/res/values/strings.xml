@@ -35,6 +35,9 @@
     <string name="save_and_share">Preview &amp; Share</string>
     <string name="editor_export">Export</string>
     <string name="editor_page_meta">Page %1$d of %2$d · %3$d%%</string>
+    <string name="active_page_badge">Page %1$d</string>
+    <string name="picker_target_page">Place on page</string>
+    <string name="picker_page_chip">Page %1$d</string>
     <string name="dock_sign">Sign</string>
     <string name="export_sheet_title">Document Ready</string>
     <string name="export_sheet_meta">%1$s · %2$s</string>

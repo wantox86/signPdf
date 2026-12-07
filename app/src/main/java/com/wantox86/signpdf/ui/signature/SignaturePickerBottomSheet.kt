@@ -14,6 +14,7 @@ import com.github.gcacace.signaturepad.views.SignaturePad
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
+import com.google.android.material.chip.Chip
 import com.wantox86.signpdf.R
 import com.wantox86.signpdf.databinding.BottomsheetSignaturePickerBinding
 import com.wantox86.signpdf.domain.model.OverlayType
@@ -26,6 +27,7 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
     private val binding get() = _binding!!
     private val signatureViewModel: SignatureViewModel by activityViewModels()
     private var isSubmitted = false
+    private var selectedPageIndex = 0
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -41,6 +43,10 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
 
         val typeName = requireArguments().getString(ARG_OVERLAY_TYPE) ?: OverlayType.TTD.name
         val overlayType = OverlayType.valueOf(typeName)
+        val totalPages = requireArguments().getInt(ARG_TOTAL_PAGES, 1).coerceAtLeast(1)
+        selectedPageIndex = requireArguments().getInt(ARG_TARGET_PAGE_INDEX, 0).coerceIn(0, totalPages - 1)
+
+        setupTargetPageChips(totalPages)
 
         binding.tvSheetTitle.text = getString(
             when (overlayType) {
@@ -63,7 +69,11 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
             isSubmitted = true
             parentFragmentManager.setFragmentResult(
                 RESULT_KEY,
-                bundleOf("action" to "saved", "type" to OverlayType.TTD.name)
+                bundleOf(
+                    "action" to "saved",
+                    "type" to OverlayType.TTD.name,
+                    RESULT_PAGE_INDEX to selectedPageIndex
+                )
             )
             dismiss()
         }
@@ -73,7 +83,11 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
             isSubmitted = true
             parentFragmentManager.setFragmentResult(
                 RESULT_KEY,
-                bundleOf("action" to "saved", "type" to OverlayType.PARAF.name)
+                bundleOf(
+                    "action" to "saved",
+                    "type" to OverlayType.PARAF.name,
+                    RESULT_PAGE_INDEX to selectedPageIndex
+                )
             )
             dismiss()
         }
@@ -86,7 +100,11 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
         binding.cardImportImage.setOnClickListener {
             parentFragmentManager.setFragmentResult(
                 RESULT_KEY,
-                bundleOf("action" to "import", "type" to overlayType.name)
+                bundleOf(
+                    "action" to "import",
+                    "type" to overlayType.name,
+                    RESULT_PAGE_INDEX to selectedPageIndex
+                )
             )
             dismiss()
         }
@@ -137,7 +155,11 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
                 signatureViewModel.saveBitmapNow(bitmap, overlayType)
                 parentFragmentManager.setFragmentResult(
                     RESULT_KEY,
-                    bundleOf("action" to "saved", "type" to overlayType.name)
+                    bundleOf(
+                        "action" to "saved",
+                        "type" to overlayType.name,
+                        RESULT_PAGE_INDEX to selectedPageIndex
+                    )
                 )
                 dismiss()
             }
@@ -163,6 +185,25 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
                     }
                 }
             }
+        }
+    }
+
+    private fun setupTargetPageChips(totalPages: Int) {
+        if (totalPages <= 1) {
+            binding.sectionTargetPage.visibility = View.GONE
+            return
+        }
+        binding.sectionTargetPage.visibility = View.VISIBLE
+        binding.chipGroupTargetPage.removeAllViews()
+        for (pageIndex in 0 until totalPages) {
+            val chip = Chip(requireContext()).apply {
+                id = View.generateViewId()
+                text = getString(R.string.picker_page_chip, pageIndex + 1)
+                isCheckable = true
+                isChecked = pageIndex == selectedPageIndex
+                setOnClickListener { selectedPageIndex = pageIndex }
+            }
+            binding.chipGroupTargetPage.addView(chip)
         }
     }
 
@@ -202,17 +243,24 @@ class SignaturePickerBottomSheet : BottomSheetDialogFragment() {
 
     companion object {
         const val RESULT_KEY = "signature_picker"
+        const val RESULT_PAGE_INDEX = "pageIndex"
         private const val ARG_OVERLAY_TYPE = "overlayType"
         private const val ARG_HAS_SAVED_SIGNATURE = "hasSavedSignature"
+        private const val ARG_TOTAL_PAGES = "totalPages"
+        private const val ARG_TARGET_PAGE_INDEX = "targetPageIndex"
 
         fun newInstance(
             overlayType: OverlayType,
-            hasSavedSignature: Boolean = false
+            hasSavedSignature: Boolean = false,
+            totalPages: Int = 1,
+            targetPageIndex: Int = 0
         ): SignaturePickerBottomSheet {
             return SignaturePickerBottomSheet().apply {
                 arguments = bundleOf(
                     ARG_OVERLAY_TYPE to overlayType.name,
-                    ARG_HAS_SAVED_SIGNATURE to hasSavedSignature
+                    ARG_HAS_SAVED_SIGNATURE to hasSavedSignature,
+                    ARG_TOTAL_PAGES to totalPages,
+                    ARG_TARGET_PAGE_INDEX to targetPageIndex
                 )
             }
         }

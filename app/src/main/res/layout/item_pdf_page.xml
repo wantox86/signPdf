@@ -43,4 +43,35 @@
         app:layout_constraintStart_toStartOf="@id/img_pdf_page"
         app:layout_constraintTop_toTopOf="@id/img_pdf_page" />
 
+    <!-- Indikator halaman aktif saat dokumen punya > 1 halaman (hanya dipakai di Editor,
+         default gone supaya layar Preview tetap bersih). -->
+    <View
+        android:id="@+id/view_active_page_border"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@drawable/bg_active_page_border"
+        android:elevation="@dimen/sp_elevation_medium"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="@id/img_pdf_page"
+        app:layout_constraintEnd_toEndOf="@id/img_pdf_page"
+        app:layout_constraintStart_toStartOf="@id/img_pdf_page"
+        app:layout_constraintTop_toTopOf="@id/img_pdf_page" />
+
+    <TextView
+        android:id="@+id/tv_active_page_badge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_active_page_badge"
+        android:elevation="@dimen/sp_elevation_medium"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="2dp"
+        android:textColor="@color/sp_on_accent"
+        android:textSize="10sp"
+        android:textStyle="bold"
+        android:visibility="gone"
+        app:layout_constraintStart_toStartOf="@id/img_pdf_page"
+        app:layout_constraintTop_toTopOf="@id/img_pdf_page" />
+
 </androidx.constraintlayout.widget.ConstraintLayout>

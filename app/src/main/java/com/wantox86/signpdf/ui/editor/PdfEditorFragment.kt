@@ -40,8 +40,12 @@ class PdfEditorFragment : Fragment() {
     private var pendingImportType: OverlayType = OverlayType.TTD
     private var awaitingOverlayType: OverlayType? = null
     private var awaitingPreviousBitmapRef: Any? = null
+    private var pendingTargetPageIndex: Int? = null
     private var progressDialog: AlertDialog? = null
     private var totalPages: Int = 0
+    private var activePageIndex: Int = 0
+    private var hasUserSelectedPage: Boolean = false
+    private var lastKnownOverlayIds: Set<String> = emptySet()
     private var currentZoomPercent: Int = 100
 
     private val importImageLauncher = registerForActivityResult(
@@ -80,11 +84,28 @@ class PdfEditorFragment : Fragment() {
             viewModel.updateOverlaysForPage(pageIndex, overlaysForThatPage)
         }
 
+        // Tap area kosong di halaman mana pun memilih halaman itu sebagai target TTD/paraf
+        // (penting untuk dokumen pendek / landscape yang 2 halamannya muat sekaligus di layar).
+        adapter.onPageTapped = { pageIndex ->
+            selectActivePage(pageIndex, fromUser = true)
+        }
+
+        adapter.onOverlaySelectionChanged = { pageIndex, selectedId ->
+            if (selectedId != null) {
+                selectActivePage(pageIndex, fromUser = true)
+            }
+        }
+
         binding.recyclerPdfPages.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                syncActivePageFromScroll(dy)
                 updateDocumentMeta()
             }
         })
+
+        binding.zoomableContainer.shouldDisallowZoom = {
+            adapter.hasSelectedOverlay()
+        }
 
         binding.zoomableContainer.onScaleChanged = { scale ->
             currentZoomPercent = (scale * 100f).roundToInt()
@@ -113,7 +134,9 @@ class PdfEditorFragment : Fragment() {
             clearAwaitingOverlay()
             SignaturePickerBottomSheet.newInstance(
                 overlayType = OverlayType.TTD,
-                hasSavedSignature = signatureViewModel.ttdBitmap.value != null
+                hasSavedSignature = signatureViewModel.ttdBitmap.value != null,
+                totalPages = totalPages.coerceAtLeast(1),
+                targetPageIndex = currentPageIndex()
             ).show(parentFragmentManager, "signature_picker_ttd")
         }
 
@@ -121,7 +144,9 @@ class PdfEditorFragment : Fragment() {
             clearAwaitingOverlay()
             SignaturePickerBottomSheet.newInstance(
                 overlayType = OverlayType.PARAF,
-                hasSavedSignature = signatureViewModel.parafBitmap.value != null
+                hasSavedSignature = signatureViewModel.parafBitmap.value != null,
+                totalPages = totalPages.coerceAtLeast(1),
+                targetPageIndex = currentPageIndex()
             ).show(parentFragmentManager, "signature_picker_paraf")
         }
 
@@ -132,10 +157,16 @@ class PdfEditorFragment : Fragment() {
             val action = bundle.getString("action") ?: return@setFragmentResultListener
             val typeName = bundle.getString("type") ?: OverlayType.TTD.name
             val overlayType = OverlayType.valueOf(typeName)
+            val chosenPage = bundle.getInt(
+                SignaturePickerBottomSheet.RESULT_PAGE_INDEX,
+                currentPageIndex()
+            ).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+            selectActivePage(chosenPage, fromUser = true)
 
             when (action) {
                 "canvas" -> {
                     awaitingOverlayType = overlayType
+                    pendingTargetPageIndex = chosenPage
                     awaitingPreviousBitmapRef = when (overlayType) {
                         OverlayType.TTD -> signatureViewModel.ttdBitmap.value
                         OverlayType.PARAF -> signatureViewModel.parafBitmap.value
@@ -148,6 +179,7 @@ class PdfEditorFragment : Fragment() {
 
                 "import" -> {
                     awaitingOverlayType = overlayType
+                    pendingTargetPageIndex = chosenPage
                     awaitingPreviousBitmapRef = when (overlayType) {
                         OverlayType.TTD -> signatureViewModel.ttdBitmap.value
                         OverlayType.PARAF -> signatureViewModel.parafBitmap.value
@@ -163,7 +195,7 @@ class PdfEditorFragment : Fragment() {
                         OverlayType.PARAF -> signatureViewModel.parafBitmap.value
                     }
                     if (savedBitmap != null) {
-                        viewModel.addOverlay(overlayType, savedBitmap, currentPageIndex())
+                        viewModel.addOverlay(overlayType, savedBitmap, chosenPage)
                     } else {
                         Snackbar.make(
                             binding.root,
@@ -214,13 +246,13 @@ class PdfEditorFragment : Fragment() {
                 launch {
                     viewModel.pages.collectLatest { pages ->
                         totalPages = pages.size
+                        activePageIndex = activePageIndex.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
                         updateDocumentMeta()
-                        // adapter.onPageVisible dipanggil dari dalam onBindViewHolder, yang bisa
-                        // memicu update pages ini secara synchronous selagi RecyclerView masih di
-                        // tengah layout pass (viewModelScope pakai Dispatchers.Main.immediate).
-                        // post() biar nunggu layout pass yang lagi jalan kelar dulu.
                         binding.recyclerPdfPages.post {
-                            if (_binding != null) adapter.setPages(pages)
+                            if (_binding != null) {
+                                adapter.setPages(pages)
+                                if (totalPages > 1) adapter.setActivePage(activePageIndex)
+                            }
                         }
                     }
                 }
@@ -253,7 +285,15 @@ class PdfEditorFragment : Fragment() {
 
                 launch {
                     viewModel.overlays.collectLatest { overlays ->
+                        val newlyAdded = overlays.lastOrNull { it.id !in lastKnownOverlayIds }
+                        lastKnownOverlayIds = overlays.map { it.id }.toSet()
                         adapter.setOverlays(overlays)
+                        // Otomatis pilih overlay yang baru saja ditambahkan biar user langsung
+                        // melihat handle resize & bisa drag/pinch tanpa perlu tap ekstra.
+                        if (newlyAdded != null) {
+                            adapter.selectOverlay(newlyAdded.pageIndex, newlyAdded.id)
+                            selectActivePage(newlyAdded.pageIndex, fromUser = true)
+                        }
                     }
                 }
 
@@ -264,7 +304,8 @@ class PdfEditorFragment : Fragment() {
                             bitmap != null &&
                             bitmap !== awaitingPreviousBitmapRef
                         ) {
-                            viewModel.addOverlay(OverlayType.TTD, bitmap, currentPageIndex())
+                            val target = pendingTargetPageIndex ?: currentPageIndex()
+                            viewModel.addOverlay(OverlayType.TTD, bitmap, target)
                             clearAwaitingOverlay()
                         }
                     }
@@ -277,7 +318,8 @@ class PdfEditorFragment : Fragment() {
                             bitmap != null &&
                             bitmap !== awaitingPreviousBitmapRef
                         ) {
-                            viewModel.addOverlay(OverlayType.PARAF, bitmap, currentPageIndex())
+                            val target = pendingTargetPageIndex ?: currentPageIndex()
+                            viewModel.addOverlay(OverlayType.PARAF, bitmap, target)
                             clearAwaitingOverlay()
                         }
                     }
@@ -342,17 +384,75 @@ class PdfEditorFragment : Fragment() {
         )
     }
 
-    // Halaman target buat nambah TTD/paraf = halaman yang PALING DOMINAN kelihatan di layar,
-    // bukan findFirstVisibleItemPosition() -- yang "first visible" bisa halaman sebelumnya yang
-    // cuma nongol beberapa px di ujung atas layar, bikin TTD ketambah ke halaman yang salah
-    // (persis keluhan "muncul di page sebelumnya").
-    private fun currentPageIndex(): Int {
-        val layoutManager = binding.recyclerPdfPages.layoutManager as? LinearLayoutManager ?: return 0
+    private fun selectActivePage(pageIndex: Int, fromUser: Boolean) {
+        if (totalPages <= 0) return
+        val clamped = pageIndex.coerceIn(0, totalPages - 1)
+        activePageIndex = clamped
+        if (fromUser) hasUserSelectedPage = true
+        if (totalPages > 1) postActivePageToAdapter(clamped)
+        updateDocumentMeta()
+    }
+
+    private fun postActivePageToAdapter(pageIndex: Int) {
+        val rv = _binding?.recyclerPdfPages ?: return
+        if (rv.isComputingLayout || rv.scrollState != RecyclerView.SCROLL_STATE_IDLE) {
+            rv.post {
+                if (_binding != null && totalPages > 1) {
+                    adapter.setActivePage(activePageIndex)
+                }
+            }
+        } else {
+            adapter.setActivePage(pageIndex)
+        }
+    }
+
+    private fun syncActivePageFromScroll(dy: Int) {
+        if (totalPages <= 1) return
+        val layoutManager = binding.recyclerPdfPages.layoutManager as? LinearLayoutManager ?: return
         val first = layoutManager.findFirstVisibleItemPosition()
         val last = layoutManager.findLastVisibleItemPosition()
-        if (first < 0) return 0
+        if (first < 0) return
 
+        // Jika user secara eksplisit sudah memilih halaman (via tap atau picker) dan halaman itu
+        // masih terlihat di layar, pertahankan pilihannya (penting saat 2 halaman pendek muat
+        // sekaligus di viewport).
+        if (hasUserSelectedPage && activePageIndex in first..last) return
+
+        val dominant = dominantVisiblePageIndex(layoutManager, first, last, dy)
+        if (dominant != activePageIndex) {
+            hasUserSelectedPage = false
+            activePageIndex = dominant
+            // onScrolled bisa dipanggil saat RecyclerView masih di tengah layout/scroll pass,
+            // jadi post() agar notifyItemChanged tidak melempar IllegalStateException.
+            binding.recyclerPdfPages.post {
+                if (_binding != null && totalPages > 1) {
+                    adapter.setActivePage(activePageIndex)
+                }
+            }
+        }
+    }
+
+    private fun currentPageIndex(): Int {
+        if (totalPages <= 0) return 0
+        if (hasUserSelectedPage && activePageIndex in 0 until totalPages) {
+            return activePageIndex
+        }
+        val layoutManager = binding.recyclerPdfPages.layoutManager as? LinearLayoutManager
+            ?: return activePageIndex.coerceIn(0, totalPages - 1)
+        val first = layoutManager.findFirstVisibleItemPosition()
+        val last = layoutManager.findLastVisibleItemPosition()
+        if (first < 0) return activePageIndex.coerceIn(0, totalPages - 1)
+        return dominantVisiblePageIndex(layoutManager, first, last, dy = 0)
+    }
+
+    private fun dominantVisiblePageIndex(
+        layoutManager: LinearLayoutManager,
+        first: Int,
+        last: Int,
+        dy: Int
+    ): Int {
         val recyclerHeight = binding.recyclerPdfPages.height
+        val atBottom = !binding.recyclerPdfPages.canScrollVertically(1)
         var bestIndex = first
         var bestVisibleHeight = -1
         for (index in first..last) {
@@ -360,7 +460,9 @@ class PdfEditorFragment : Fragment() {
             val visibleTop = maxOf(itemView.top, 0)
             val visibleBottom = minOf(itemView.bottom, recyclerHeight)
             val visibleHeight = visibleBottom - visibleTop
-            if (visibleHeight > bestVisibleHeight) {
+            val wins = visibleHeight > bestVisibleHeight ||
+                (atBottom && dy > 0 && visibleHeight == bestVisibleHeight)
+            if (wins) {
                 bestVisibleHeight = visibleHeight
                 bestIndex = index
             }
@@ -385,6 +487,7 @@ class PdfEditorFragment : Fragment() {
     private fun clearAwaitingOverlay() {
         awaitingOverlayType = null
         awaitingPreviousBitmapRef = null
+        pendingTargetPageIndex = null
     }
 
     override fun onDestroyView() {
