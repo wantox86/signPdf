@@ -42,6 +42,9 @@ class ZoomableContainer @JvmOverloads constructor(
 
     private var scale = MIN_SCALE
     var onScaleChanged: ((Float) -> Unit)? = null
+    // Saat ada overlay TTD/paraf yang sedang selected, 2-jari pinch diarahkan ke
+    // SignatureOverlayView buat resize TTD — bukan dibajak jadi zoom halaman.
+    var shouldDisallowZoom: () -> Boolean = { false }
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var isIntercepting = false
     private var lastX = 0f
@@ -73,6 +76,12 @@ class ZoomableContainer @JvmOverloads constructor(
 
     private fun targetChild(): View? = if (childCount > 0) getChildAt(0) else null
 
+    internal fun setZoomScale(newScale: Float) {
+        val target = targetChild() ?: return
+        scale = newScale.coerceIn(MIN_SCALE, MAX_SCALE)
+        applyTransform(target)
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -81,8 +90,13 @@ class ZoomableContainer @JvmOverloads constructor(
                 lastY = ev.y
             }
 
-            // Jari kedua nempel = pasti mau pinch (bukan scroll/drag biasa), tangkep langsung.
-            MotionEvent.ACTION_POINTER_DOWN -> isIntercepting = true
+            // Jari kedua nempel = pinch-zoom halaman, KECUALI ada overlay yang sedang selected
+            // (biar 2-jari pinch langsung diteruskan ke SignatureOverlayView buat resize TTD).
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!shouldDisallowZoom()) {
+                    isIntercepting = true
+                }
+            }
 
             MotionEvent.ACTION_MOVE -> {
                 if (!isIntercepting && scale > MIN_SCALE && ev.pointerCount == 1) {
